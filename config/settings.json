@@ -1,0 +1,14 @@
+{
+  "sessionTimeoutMinutes": 30,
+  "dayResetHour": 6,
+  "historyBufferSize": 30,
+  "textChunkLimit": 4000,
+  "mediaMaxMb": 50,
+  "apiPort": 7890,
+  "reconnect": {
+    "initialMs": 2000,
+    "maxMs": 30000,
+    "factor": 1.8,
+    "maxAttempts": 12
+  }
+}

@@ -1,0 +1,175 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { WASocket } from "@whiskeysockets/baileys";
+import type { MessageHistory } from "./history.js";
+import { resolveRecipient } from "./filter.js";
+import { markdownToWhatsApp, chunkMessage } from "./format.js";
+import { prepareOutboundDocument } from "./media.js";
+import { EchoTracker } from "./echo.js";
+import type { Settings } from "./types.js";
+
+interface ApiDependencies {
+  getSocket: () => WASocket | null;
+  history: MessageHistory;
+  echoTracker: EchoTracker;
+  settings: Settings;
+  isConnected: () => boolean;
+  startTime: number;
+}
+
+function readBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
+    req.on("error", reject);
+  });
+}
+
+function json(res: ServerResponse, status: number, data: unknown): void {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(data));
+}
+
+function parsePath(url: string): { path: string; params: URLSearchParams } {
+  const parsed = new URL(url, "http://localhost");
+  return { path: parsed.pathname, params: parsed.searchParams };
+}
+
+export function createApiServer(deps: ApiDependencies) {
+  const server = createServer(async (req, res) => {
+    const { path, params } = parsePath(req.url || "/");
+    const method = req.method?.toUpperCase();
+
+    try {
+      // GET /health
+      if (method === "GET" && path === "/health") {
+        json(res, 200, {
+          connected: deps.isConnected(),
+          uptime: Math.round((Date.now() - deps.startTime) / 1000),
+        });
+        return;
+      }
+
+      // POST /resolve
+      if (method === "POST" && path === "/resolve") {
+        const body = JSON.parse(await readBody(req));
+        const result = resolveRecipient(body.name);
+        if (!result) {
+          json(res, 404, { error: `Recipient not found: ${body.name}` });
+          return;
+        }
+        json(res, 200, result);
+        return;
+      }
+
+      // GET /history/:jid
+      if (method === "GET" && path.startsWith("/history/")) {
+        const jid = decodeURIComponent(path.slice("/history/".length));
+        const count = parseInt(params.get("count") || "10", 10);
+        const messages = deps.history.get(jid, count);
+        json(res, 200, { messages });
+        return;
+      }
+
+      // POST /send
+      if (method === "POST" && path === "/send") {
+        const sock = deps.getSocket();
+        if (!sock || !deps.isConnected()) {
+          json(res, 503, { error: "WhatsApp not connected" });
+          return;
+        }
+
+        const body = JSON.parse(await readBody(req));
+        const { to, message, document: docPath } = body as {
+          to: string;
+          message: string;
+          document?: string;
+        };
+
+        // Resolve recipient
+        const recipient = resolveRecipient(to);
+        if (!recipient) {
+          json(res, 404, { error: `Recipient not found: ${to}` });
+          return;
+        }
+
+        const sentIds: string[] = [];
+
+        // Send typing indicator
+        try {
+          await sock.sendPresenceUpdate("composing", recipient.jid);
+        } catch {
+          // non-fatal
+        }
+
+        // Send document attachment if provided
+        if (docPath) {
+          const doc = prepareOutboundDocument(docPath);
+          const result = await sock.sendMessage(recipient.jid, {
+            document: doc.buffer,
+            mimetype: doc.mimetype,
+            fileName: doc.fileName,
+          });
+          if (result?.key.id) {
+            deps.echoTracker.track(result.key.id);
+            sentIds.push(result.key.id);
+          }
+        }
+
+        // Convert and chunk text message
+        if (message) {
+          const { text, codeAttachments } = markdownToWhatsApp(message);
+          const chunks = chunkMessage(text, deps.settings.textChunkLimit);
+
+          for (let i = 0; i < chunks.length; i++) {
+            const result = await sock.sendMessage(recipient.jid, {
+              text: chunks[i],
+            });
+            if (result?.key.id) {
+              deps.echoTracker.track(result.key.id);
+              sentIds.push(result.key.id);
+            }
+
+            // Small delay between chunks
+            if (i < chunks.length - 1) {
+              await new Promise((r) => setTimeout(r, 500));
+            }
+          }
+
+          // Send code attachments as .txt documents
+          for (const attach of codeAttachments) {
+            const buf = Buffer.from(attach.content, "utf-8");
+            const result = await sock.sendMessage(recipient.jid, {
+              document: buf,
+              mimetype: "text/plain",
+              fileName: attach.filename,
+            });
+            if (result?.key.id) {
+              deps.echoTracker.track(result.key.id);
+              sentIds.push(result.key.id);
+            }
+          }
+        }
+
+        // Stop typing indicator
+        try {
+          await sock.sendPresenceUpdate("paused", recipient.jid);
+        } catch {
+          // non-fatal
+        }
+
+        json(res, 200, { ok: true, messageIds: sentIds });
+        return;
+      }
+
+      json(res, 404, { error: "Not found" });
+    } catch (err) {
+      console.error("[api] Error handling request:", err);
+      json(res, 500, {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  return server;
+}

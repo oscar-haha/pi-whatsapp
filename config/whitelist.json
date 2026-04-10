@@ -1,0 +1,8 @@
+{
+  "contacts": [
+    { "id": "447700900000@s.whatsapp.net", "name": "Oscar" }
+  ],
+  "groups": [
+    { "id": "120363000000000000@g.us", "name": "Dev Team", "requireMention": true }
+  ]
+}
