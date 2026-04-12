@@ -1,5 +1,7 @@
-import makeWASocket, {
+import {
+  makeWASocket,
   useMultiFileAuthState,
+  fetchLatestBaileysVersion,
   DisconnectReason,
   getContentType,
   type WASocket,
@@ -22,8 +24,8 @@ import { ReconnectManager } from "./reconnect.js";
 import { SessionManager } from "./session.js";
 import { EchoTracker } from "./echo.js";
 import { createApiServer } from "./api.js";
-import { downloadInboundMedia } from "./media.js";
-import { cleanupOldMedia } from "./media.js";
+import { downloadInboundMedia, cleanupOldMedia } from "./media.js";
+import { parseCommand, generateHelpText, discoverArtifacts, generateResumeList, selectResumeOption, appendCommandHistory } from "./commands.js";
 import type { HistoryEntry } from "./types.js";
 
 const settings = getSettings();
@@ -38,7 +40,10 @@ const startTime = Date.now();
 const history = new MessageHistory(settings);
 const reconnectManager = new ReconnectManager(settings.reconnect);
 const sessionManager = new SessionManager(settings);
+sessionManager.setHistory(history);
 const echoTracker = new EchoTracker();
+const processedIncoming = new Set<string>(); // Track processed incoming message IDs
+const PROCESSED_MSG_TTL = 60 * 60 * 1000; // Keep for 1 hour
 
 // Ensure data directories exist
 mkdirSync(getDataPath("auth"), { recursive: true });
@@ -47,6 +52,39 @@ mkdirSync(getDataPath("history"), { recursive: true });
 
 // Load config
 loadWhitelist();
+
+// Set up fallback sender — when pi doesn't use whatsapp-send, auto-send the response
+sessionManager.setSendFallback(async (jid: string, text: string) => {
+  if (!sock || !connected) {
+    console.error("[watchdog] Cannot fallback-send: not connected");
+    return;
+  }
+  try {
+    await sock.sendPresenceUpdate("composing", jid);
+    const { chunkMessage } = await import("./format.js");
+    const chunks = chunkMessage(text, settings.textChunkLimit);
+    for (const chunk of chunks) {
+      const result = await sock.sendMessage(jid, { text: chunk });
+      if (result?.key.id) echoTracker.track(result.key.id);
+    }
+    await sock.sendPresenceUpdate("paused", jid);
+    // Record bot reply in history
+    history.push(jid, {
+      id: `bot-fallback-${Date.now()}`,
+      jid,
+      sender: "bot",
+      senderName: "Bot",
+      timestamp: Date.now(),
+      type: "text",
+      text,
+    });
+    console.log(`[watchdog] Fallback sent ${chunks.length} chunk(s) to ${jid}`);
+  } catch (err) {
+    console.error("[watchdog] Fallback send error:", err);
+  }
+});
+
+sessionManager.startHealthCheck();
 history.restore();
 history.startPeriodicFlush();
 
@@ -57,6 +95,7 @@ setInterval(() => cleanupOldMedia(24 * 60 * 60 * 1000), 60 * 60 * 1000);
 const apiServer = createApiServer({
   getSocket: () => sock,
   history,
+  sessionManager,
   echoTracker,
   settings,
   isConnected: () => connected,
@@ -142,9 +181,12 @@ async function connectToWhatsApp(): Promise<void> {
 
   const authDir = getDataPath("auth");
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
+  const { version } = await fetchLatestBaileysVersion();
+  console.log(`[watchdog] Using WA version: ${version.join(".")}`);
 
   sock = makeWASocket({
     auth: state,
+    version,
     logger,
     browser: ["pi-whatsapp", "Desktop", "1.0.0"],
   });
@@ -156,18 +198,20 @@ async function connectToWhatsApp(): Promise<void> {
   });
 
   // Connection state management
-  sock.ev.on("connection.update", (update) => {
+  sock.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect, qr } = update;
 
     // Handle QR code for authentication
     if (qr) {
-      console.log("[watchdog] Scan this QR code with WhatsApp:");
-      // Dynamic import qrcode-terminal if available, otherwise print raw
-      import("qrcode-terminal")
-        .then((qrt) => qrt.generate(qr, { small: true }))
-        .catch(() => {
-          console.log("[watchdog] QR string (use a QR renderer):", qr);
-        });
+      console.log("\n[watchdog] Scan this QR code with WhatsApp:\n");
+      try {
+        const qrt = await import("qrcode-terminal");
+        qrt.default.generate(qr, { small: true });
+      } catch (e) {
+        console.log("[watchdog] QR render failed:", e);
+        console.log("[watchdog] QR string:", qr);
+      }
+      console.log("");
     }
 
     if (connection === "open") {
@@ -213,10 +257,23 @@ async function connectToWhatsApp(): Promise<void> {
 
   // Message handler
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    // Skip historical messages on initial sync
-    if (type !== "notify") return;
+    console.log(`[watchdog] messages.upsert: type=${type}, count=${messages.length}`);
+    for (const msg of messages) {
+      console.log(`[watchdog]   from=${msg.key.remoteJid} fromMe=${msg.key.fromMe} type=${type} id=${msg.key.id}`);
+    }
 
     for (const msg of messages) {
+      // For "append" (historical/offline) messages, only process recent ones (last 5 min)
+      if (type !== "notify") {
+        const msgTime = (msg.messageTimestamp as number) * 1000 || 0;
+        const age = Date.now() - msgTime;
+        if (age > 5 * 60 * 1000) {
+          console.log(`[watchdog] Skipping old append message (${Math.round(age / 60000)}m old): ${msg.key.id}`);
+          continue;
+        }
+        console.log(`[watchdog] Processing recent append message (${Math.round(age / 1000)}s old): ${msg.key.id}`);
+      }
+
       try {
         await handleMessage(msg);
       } catch (err) {
@@ -228,10 +285,19 @@ async function connectToWhatsApp(): Promise<void> {
 
 async function handleMessage(msg: WAMessage): Promise<void> {
   // Skip own messages
-  if (msg.key.fromMe) return;
+  if (msg.key.fromMe) {
+    console.log("[watchdog] Skipping own message");
+    return;
+  }
 
   // Skip echo
   if (msg.key.id && echoTracker.isEcho(msg.key.id)) return;
+
+  // Skip already processed incoming messages
+  if (msg.key.id && processedIncoming.has(msg.key.id)) {
+    console.log(`[watchdog] Skipping already processed message: ${msg.key.id}`);
+    return;
+  }
 
   const jid = msg.key.remoteJid;
   if (!jid) return;
@@ -241,7 +307,11 @@ async function handleMessage(msg: WAMessage): Promise<void> {
 
   // Check whitelist
   const entry = isWhitelisted(jid);
-  if (!entry) return;
+  if (!entry) {
+    console.log(`[watchdog] Not whitelisted: ${jid}`);
+    return;
+  }
+  console.log(`[watchdog] Whitelisted: ${jid} → ${entry.name}`);
 
   // Check group mention requirement
   if (entry.type === "group") {
@@ -256,6 +326,21 @@ async function handleMessage(msg: WAMessage): Promise<void> {
 
   const text = extractText(msg);
   const senderName = getSenderName(msg, entry);
+
+  // Command handling (intercept before session routing)
+  if (text && text.trim().startsWith("/")) {
+    const cmd = parseCommand(text);
+    if (cmd) {
+      if (msg.key.id) {
+        processedIncoming.add(msg.key.id);
+        setTimeout(() => processedIncoming.delete(msg.key.id!), PROCESSED_MSG_TTL);
+      }
+      
+      // We process the command directly and don't forward it to the session manager
+      await handleCommand(cmd, jid, entry.name);
+      return; // Skip normal message handling
+    }
+  }
 
   // Handle media
   const media = await downloadInboundMedia(msg, settings.mediaMaxMb);
@@ -272,6 +357,13 @@ async function handleMessage(msg: WAMessage): Promise<void> {
   const messageText = text || media?.descriptor || "";
   if (!messageText) return;
 
+  // Mark as processed
+  if (msg.key.id) {
+    processedIncoming.add(msg.key.id);
+    // Clean up old entries after TTL
+    setTimeout(() => processedIncoming.delete(msg.key.id!), PROCESSED_MSG_TTL);
+  }
+
   // Feed to session manager
   const formattedHistory = history.formatForContext(jid);
   sessionManager.handleMessage(
@@ -281,6 +373,100 @@ async function handleMessage(msg: WAMessage): Promise<void> {
     messageText,
     mediaFiles,
   );
+}
+
+async function handleCommand(cmd: ReturnType<typeof parseCommand>, jid: string, whitelistName: string): Promise<void> {
+  if (!cmd || !sock) return;
+
+  // Log command separately from conversation history
+  appendCommandHistory(jid, cmd);
+
+  try {
+    let responseText = "";
+
+    switch (cmd.type) {
+      case "help":
+        responseText = generateHelpText();
+        break;
+
+      case "status": {
+        const sessionStatus = sessionManager.getSessionStatus(jid);
+        if (sessionStatus.status === "none") {
+          responseText = "*No active session.* Send a message to start one.";
+        } else {
+          const stateEmoji = sessionStatus.status === "working" ? "⏳" : sessionStatus.status === "idle" ? "💤" : "💀";
+          responseText = `*Session Status*\n${stateEmoji} State: ${sessionStatus.status}`;
+          if (sessionStatus.idleMinutes > 0) {
+            responseText += ` (${sessionStatus.idleMinutes} min idle)`;
+          }
+          if (sessionStatus.tmuxSession) {
+            responseText += `\nSession: ${sessionStatus.tmuxSession}`;
+          }
+        }
+        break;
+      }
+
+      case "resume": {
+        const artifacts = discoverArtifacts(jid);
+        
+        if (cmd.args.length === 0) {
+          responseText = generateResumeList(artifacts);
+        } else {
+          const selected = selectResumeOption(artifacts, cmd.args[0]);
+          if (!selected) {
+            responseText = `*Error:* Could not find session matching "${cmd.args[0]}"\n\n` + generateResumeList(artifacts);
+          } else {
+            responseText = `*Resuming session:* ${selected.filename}\n_Please wait while I restore the context..._`;
+            
+            // Send the response first
+            await sock.sendPresenceUpdate("composing", jid);
+            const result = await sock.sendMessage(jid, { text: responseText });
+            if (result?.key.id) echoTracker.track(result.key.id);
+            await sock.sendPresenceUpdate("paused", jid);
+            
+            // Then spawn the session with the resumed file
+            // Pass empty history and message since we're resuming from the file
+            sessionManager.handleMessage(
+              jid,
+              whitelistName,
+              "",
+              `[Session resumed from ${selected.filename}]`,
+              [],
+              selected.path
+            );
+            return; // Early return since we already sent the response
+          }
+        }
+        break;
+      }
+
+      default:
+        responseText = `*Unknown Command*\nType /help for a list of available commands.`;
+        break;
+    }
+
+    if (responseText) {
+      await sock.sendPresenceUpdate("composing", jid);
+      const { markdownToWhatsApp, chunkMessage } = await import("./format.js");
+      const { text } = markdownToWhatsApp(responseText);
+      const chunks = chunkMessage(text, settings.textChunkLimit);
+      
+      for (const chunk of chunks) {
+        const result = await sock.sendMessage(jid, { text: chunk });
+        if (result?.key.id) {
+          echoTracker.track(result.key.id);
+        }
+      }
+      await sock.sendPresenceUpdate("paused", jid);
+    }
+  } catch (err) {
+    console.error(`[watchdog] Command handling error for ${jid}:`, err);
+    try {
+      await sock.sendMessage(jid, { text: `*Error processing command:* ${err instanceof Error ? err.message : String(err)}` });
+    } catch {
+      // non-fatal
+    }
+  }
 }
 
 function recordHistory(

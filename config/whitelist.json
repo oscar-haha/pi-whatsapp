@@ -1,8 +1,7 @@
 {
   "contacts": [
-    { "id": "447700900000@s.whatsapp.net", "name": "Oscar" }
+    { "id": "447835074499@s.whatsapp.net", "name": "Oscar" },
+    { "id": "15827004879044@lid", "name": "Oscar" }
   ],
-  "groups": [
-    { "id": "120363000000000000@g.us", "name": "Dev Team", "requireMention": true }
-  ]
+  "groups": []
 }

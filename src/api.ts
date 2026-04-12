@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { WASocket } from "@whiskeysockets/baileys";
 import type { MessageHistory } from "./history.js";
+import type { SessionManager } from "./session.js";
 import { resolveRecipient } from "./filter.js";
 import { markdownToWhatsApp, chunkMessage } from "./format.js";
 import { prepareOutboundDocument } from "./media.js";
@@ -10,6 +11,7 @@ import type { Settings } from "./types.js";
 interface ApiDependencies {
   getSocket: () => WASocket | null;
   history: MessageHistory;
+  sessionManager: SessionManager;
   echoTracker: EchoTracker;
   settings: Settings;
   isConnected: () => boolean;
@@ -47,6 +49,27 @@ export function createApiServer(deps: ApiDependencies) {
           connected: deps.isConnected(),
           uptime: Math.round((Date.now() - deps.startTime) / 1000),
         });
+        return;
+      }
+
+      // GET /sessions
+      if (method === "GET" && path === "/sessions") {
+        json(res, 200, { sessions: deps.sessionManager.getActiveSessions() });
+        return;
+      }
+
+      // GET /sessions/:jid/status
+      if (method === "GET" && path.startsWith("/sessions/") && path.endsWith("/status")) {
+        const jid = decodeURIComponent(path.slice("/sessions/".length, -"/status".length));
+        json(res, 200, deps.sessionManager.getSessionStatus(jid));
+        return;
+      }
+
+      // POST /sessions/kill
+      if (method === "POST" && path === "/sessions/kill") {
+        const body = JSON.parse(await readBody(req));
+        deps.sessionManager.killSession(body.jid);
+        json(res, 200, { ok: true });
         return;
       }
 
@@ -156,6 +179,22 @@ export function createApiServer(deps: ApiDependencies) {
           await sock.sendPresenceUpdate("paused", recipient.jid);
         } catch {
           // non-fatal
+        }
+
+        // Mark that a response was sent so the fallback doesn't double-send
+        deps.sessionManager.markResponseSent(recipient.jid);
+
+        // Record bot reply in history so follow-up context includes it
+        if (message) {
+          deps.history.push(recipient.jid, {
+            id: sentIds[0] || `bot-${Date.now()}`,
+            jid: recipient.jid,
+            sender: "bot",
+            senderName: "Bot",
+            timestamp: Date.now(),
+            type: "text",
+            text: message,
+          });
         }
 
         json(res, 200, { ok: true, messageIds: sentIds });
