@@ -1,4 +1,4 @@
-import { readdirSync, statSync, existsSync, mkdirSync, appendFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync, existsSync, mkdirSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { getDataPath } from "./config.js";
@@ -15,6 +15,7 @@ export interface ResumeOption {
   path: string;
   modified: Date;
   size: number;
+  summary: string;
 }
 
 export interface CommandHistoryEntry {
@@ -87,12 +88,52 @@ export function getArtifactsDir(jid: string): string {
 }
 
 /**
- * Get the pi sessions directory path for a given project cwd.
- * Pi stores sessions at ~/.pi/agent/sessions/--<cwd-with-dashes>--/
+ * Get the pi sessions directory path for a given cwd.
+ * Pi stores sessions at ~/.pi/agent/sessions/--<cwd-with-slashes-as-dashes>--/
  */
-function getPiSessionsDir(projectDir: string): string {
-  const escaped = projectDir.replace(/\//g, "-");
-  return join(homedir(), ".pi", "agent", "sessions", `-${escaped}-`);
+function getPiSessionsDir(cwd: string): string {
+  // Pi converts /home/piuser/foo → --home-piuser-foo--
+  const escaped = cwd.replace(/^\//, "").replace(/\//g, "-");
+  return join(homedir(), ".pi", "agent", "sessions", `--${escaped}--`);
+}
+
+/**
+ * Extract a human-readable summary from a pi session .jsonl file.
+ * Reads the first WhatsApp user message, or falls back to the date.
+ */
+function extractSessionSummary(filePath: string): string {
+  try {
+    const raw = readFileSync(filePath, "utf-8");
+    const lines = raw.split("\n").slice(0, 50); // only scan first 50 lines
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const d = JSON.parse(line);
+      if (d.type === "message" && d.message?.role === "user") {
+        let text = "";
+        const content = d.message.content;
+        if (Array.isArray(content)) {
+          for (const c of content) {
+            if (c.type === "text") { text += c.text; break; }
+          }
+        } else if (typeof content === "string") {
+          text = content;
+        }
+        // Extract actual WhatsApp message from wrapper
+        const waMatch = text.match(/\[WhatsApp message from .*?\]:\s*(.+)/s);
+        const msg = waMatch ? waMatch[1].trim() : text.trim();
+        // Skip markers and commands
+        if (msg && !msg.startsWith("[Current message") && !msg.startsWith("/")) {
+          return msg.length > 60 ? msg.slice(0, 57) + "..." : msg;
+        }
+      }
+    }
+  } catch {}
+  // Fallback: extract date from filename (e.g., 2026-04-12T17-07-29)
+  const dateMatch = filePath.match(/(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})/);
+  if (dateMatch) {
+    return `Session ${dateMatch[1]} ${dateMatch[2]}:${dateMatch[3]}`;
+  }
+  return "Session";
 }
 
 /**
@@ -105,7 +146,8 @@ function scanForJsonl(dir: string): ResumeOption[] {
     return files.map((filename, index) => {
       const filePath = join(dir, filename);
       const stats = statSync(filePath);
-      return { index: index + 1, filename, path: filePath, modified: stats.mtime, size: stats.size };
+      const summary = extractSessionSummary(filePath);
+      return { index: index + 1, filename, path: filePath, modified: stats.mtime, size: stats.size, summary };
     });
   } catch {
     return [];
@@ -120,18 +162,26 @@ function scanForJsonl(dir: string): ResumeOption[] {
 export function discoverArtifacts(jid: string): ResumeOption[] {
   const artifactsDir = getArtifactsDir(jid);
   const projectDir = getProjectDir(jid);
-  const piSessionsDir = getPiSessionsDir(projectDir);
 
-  // Scan all possible locations
-  const allOptions: ResumeOption[] = [
-    ...scanForJsonl(artifactsDir),
-    ...scanForJsonl(piSessionsDir),
-  ];
+  // Scan all possible session locations
+  const dirs = new Set<string>();
+  dirs.add(artifactsDir);
+  dirs.add(getPiSessionsDir(projectDir));                    // per-user project dir
+  dirs.add(getPiSessionsDir("/home/piuser/pi-whatsapp"));    // legacy cwd
 
-  // Also check the legacy path (sessions created before per-user project dirs)
-  const legacyDir = getPiSessionsDir("/home/piuser/pi-whatsapp");
-  if (legacyDir !== piSessionsDir) {
-    allOptions.push(...scanForJsonl(legacyDir));
+  // Also scan all session dirs — catch any we missed
+  const sessionsRoot = join(homedir(), ".pi", "agent", "sessions");
+  if (existsSync(sessionsRoot)) {
+    try {
+      for (const d of readdirSync(sessionsRoot)) {
+        dirs.add(join(sessionsRoot, d));
+      }
+    } catch {}
+  }
+
+  const allOptions: ResumeOption[] = [];
+  for (const dir of dirs) {
+    allOptions.push(...scanForJsonl(dir));
   }
 
   // Deduplicate by filename
@@ -183,27 +233,23 @@ export function generateResumeList(options: ResumeOption[]): string {
   }
   
   const lines = ["*Available Sessions:*\n"];
-  
+
   for (const opt of options) {
     const date = opt.modified.toLocaleDateString("en-GB", {
       day: "2-digit",
       month: "short",
-      year: "numeric",
     });
     const time = opt.modified.toLocaleTimeString("en-GB", {
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
     });
-    const sizeKb = Math.round(opt.size / 1024);
-    
-    lines.push(`${opt.index}. ${opt.filename}`);
-    lines.push(`   Modified: ${date} ${time} | Size: ${sizeKb}KB`);
+
+    lines.push(`*${opt.index}.* ${opt.summary}`);
+    lines.push(`   _${date} ${time}_`);
   }
-  
-  lines.push("\n*To resume:*");
-  lines.push("Send `/resume <number>` or `/resume <filename>`");
-  lines.push("Example: `/resume 1`");
+
+  lines.push("\n`/resume <number>` to resume");
   
   return lines.join("\n");
 }
