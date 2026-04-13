@@ -256,30 +256,40 @@ export class SessionManager {
     console.log(`[session] Killed tmux session: ${session.tmuxSession}`);
   }
 
-  private resetIdleTimer(jid: string): void {
+  private resetIdleTimer(jid: string, extensions = 0): void {
     const session = this.sessions.get(jid);
     if (!session) return;
 
     if (session.idleTimer) clearTimeout(session.idleTimer);
+    const MAX_EXTENSIONS = 3;
 
     session.idleTimer = setTimeout(() => {
-      // Check if pi is still busy before killing
-      if (this.isPiBusy(session.tmuxSession)) {
+      const timeSinceActivity = Date.now() - session.lastActivity;
+
+      // If a new message arrived recently (within timeout window), reset fully
+      if (timeSinceActivity < this.settings.sessionTimeoutMinutes * 60 * 1000 * 0.9) {
+        console.log(`[session] Activity detected for ${session.tmuxSession} — resetting timer`);
+        this.resetIdleTimer(jid, 0);
+        return;
+      }
+
+      if (this.isPiBusy(session.tmuxSession) && extensions < MAX_EXTENSIONS) {
         console.log(
-          `[session] Idle timeout for ${session.tmuxSession} but pi is busy — extending 5 min`,
+          `[session] Idle timeout for ${session.tmuxSession} but pi is busy — extending 5 min (${extensions + 1}/${MAX_EXTENSIONS})`,
         );
-        // Extend by 5 minutes and check again
-        session.idleTimer = setTimeout(() => {
-          console.log(`[session] Extended timeout expired for ${session.tmuxSession} — killing`);
-          this.killSession(jid);
-        }, 5 * 60 * 1000);
+        this.resetIdleTimer(jid, extensions + 1);
+        return;
+      }
+
+      if (extensions >= MAX_EXTENSIONS) {
+        console.log(`[session] Max extensions reached for ${session.tmuxSession} — killing`);
       } else {
         console.log(
           `[session] Idle timeout for ${session.tmuxSession} (${this.settings.sessionTimeoutMinutes} min)`,
         );
-        this.killSession(jid);
       }
-    }, this.settings.sessionTimeoutMinutes * 60 * 1000);
+      this.killSession(jid);
+    }, extensions > 0 ? 5 * 60 * 1000 : this.settings.sessionTimeoutMinutes * 60 * 1000);
   }
 
   private isSessionAlive(tmuxName: string): boolean {

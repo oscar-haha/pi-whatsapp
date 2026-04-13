@@ -26,6 +26,7 @@ import { EchoTracker } from "./echo.js";
 import { createApiServer } from "./api.js";
 import { downloadInboundMedia, cleanupOldMedia } from "./media.js";
 import { parseCommand, generateHelpText, discoverArtifacts, generateResumeList, selectResumeOption, appendCommandHistory } from "./commands.js";
+import { fetchAllQuotas, formatLimits, fetchCombos, formatCombos } from "./omni.js";
 import type { HistoryEntry } from "./types.js";
 
 const settings = getSettings();
@@ -342,20 +343,24 @@ async function handleMessage(msg: WAMessage): Promise<void> {
     }
   }
 
-  // Handle media
+  // Skip empty messages (often caused by Bad MAC encryption errors)
   const media = await downloadInboundMedia(msg, settings.mediaMaxMb);
+  const hasContent = text.trim().length > 0 || (media && media.path);
+  if (!hasContent) {
+    console.log(`[watchdog] Skipping empty message from ${jid} (possible Bad MAC)`);
+    return;
+  }
+
   const mediaFiles: string[] = [];
 
-  // Record in history
+  // Record in history (only non-empty messages)
   const historyEntry = recordHistory(msg, jid, senderName, media);
 
   if (media?.path) {
     mediaFiles.push(media.path);
   }
 
-  // Only trigger session if there's text or meaningful media
   const messageText = text || media?.descriptor || "";
-  if (!messageText) return;
 
   // Mark as processed
   if (msg.key.id) {
@@ -409,7 +414,7 @@ async function handleCommand(cmd: ReturnType<typeof parseCommand>, jid: string, 
       case "resume": {
         const artifacts = discoverArtifacts(jid);
         
-        if (cmd.args.length === 0) {
+        if (cmd.args.length === 0 || cmd.args[0].toLowerCase() === 'list') {
           responseText = generateResumeList(artifacts);
         } else {
           const selected = selectResumeOption(artifacts, cmd.args[0]);
@@ -436,6 +441,32 @@ async function handleCommand(cmd: ReturnType<typeof parseCommand>, jid: string, 
             );
             return; // Early return since we already sent the response
           }
+        }
+        break;
+      }
+
+      case "kill": {
+        sessionManager.killSession(jid);
+        responseText = "Session killed.";
+        break;
+      }
+
+      case "omni-limits": {
+        try {
+          const accounts = await fetchAllQuotas();
+          responseText = formatLimits(accounts);
+        } catch (e: any) {
+          responseText = `*Error fetching limits:* ${e.message}`;
+        }
+        break;
+      }
+
+      case "omni-combos": {
+        try {
+          const combos = await fetchCombos();
+          responseText = formatCombos(combos);
+        } catch (e: any) {
+          responseText = `*Error fetching combos:* ${e.message}`;
         }
         break;
       }

@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { getDataPath } from "./config.js";
 
 export interface Command {
-  type: "help" | "resume" | "status" | "unknown";
+  type: "help" | "resume" | "status" | "kill" | "omni-limits" | "omni-combos" | "unknown";
   args: string[];
   raw: string;
 }
@@ -39,7 +39,7 @@ export function parseCommand(text: string): Command | null {
   const cmd = parts[0].toLowerCase();
   const args = parts.slice(1);
   
-  if (cmd === "help") {
+  if (cmd === "help" || cmd === "commands") {
     return { type: "help", args, raw: trimmed };
   }
   
@@ -49,6 +49,23 @@ export function parseCommand(text: string): Command | null {
 
   if (cmd === "status") {
     return { type: "status", args, raw: trimmed };
+  }
+
+  if (cmd === "kill") {
+    return { type: "kill", args, raw: trimmed };
+  }
+
+  // Compound /omni commands
+  if (cmd === "omni") {
+    const sub = args[0]?.toLowerCase();
+    if (sub === "limits" || sub === "quota" || sub === "usage") {
+      return { type: "omni-limits", args: args.slice(1), raw: trimmed };
+    }
+    if (sub === "combos" || sub === "combo") {
+      return { type: "omni-combos", args: args.slice(1), raw: trimmed };
+    }
+    // /omni alone → show help
+    return { type: "help", args, raw: trimmed };
   }
 
   // Unknown command
@@ -140,24 +157,20 @@ export function discoverArtifacts(jid: string): ResumeOption[] {
 export function generateHelpText(): string {
   return `*Available Commands*
 
-/help
-  Show this help message
+/help — Show this help message
+/status — Check if the agent is working or idle
+/kill — Kill the active session
 
-/status
-  Check if the agent is working, idle, or inactive
+/resume — List sessions you can resume
+/resume <number> — Resume a session by number
+/resume <filename> — Resume by filename
 
-/resume
-  List available session files (.jsonl) that you can resume
-
-/resume <number>
-  Resume a specific session by its number from the list
-
-/resume <filename.jsonl>
-  Resume a specific session by filename
+/omni limits — Live provider usage quotas
+/omni combos — Show OmniRoute combo list
 
 *Examples:*
 /status
-/resume
+/omni limits
 /resume 1`;
 }
 
