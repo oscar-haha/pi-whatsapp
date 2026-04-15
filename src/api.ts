@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { WASocket } from "@whiskeysockets/baileys";
+import type { WASocket } from "baileys";
 import type { MessageHistory } from "./history.js";
 import type { SessionManager } from "./session.js";
 import { resolveRecipient } from "./filter.js";
@@ -125,17 +125,42 @@ export function createApiServer(deps: ApiDependencies) {
           // non-fatal
         }
 
-        // Send document attachment if provided
+        // Send file attachment if provided (auto-detects image vs document)
         if (docPath) {
           const doc = prepareOutboundDocument(docPath);
-          const result = await sock.sendMessage(recipient.jid, {
-            document: doc.buffer,
-            mimetype: doc.mimetype,
-            fileName: doc.fileName,
-          });
+          const isImage = doc.mimetype.startsWith("image/");
+
+          let result;
+          if (isImage) {
+            result = await sock.sendMessage(recipient.jid, {
+              image: doc.buffer,
+              mimetype: doc.mimetype,
+              caption: message || undefined,
+            });
+          } else {
+            result = await sock.sendMessage(recipient.jid, {
+              document: doc.buffer,
+              mimetype: doc.mimetype,
+              fileName: doc.fileName,
+            });
+          }
           if (result?.key.id) {
             deps.echoTracker.track(result.key.id);
             sentIds.push(result.key.id);
+          }
+          // If image was sent with caption, skip sending message as separate text
+          if (isImage && message) {
+            // Caption already included with image — clear message to avoid double-send
+            json(res, 200, { ok: true, messageIds: sentIds });
+            deps.sessionManager.markResponseSent(recipient.jid);
+            if (message) {
+              deps.history.push(recipient.jid, {
+                id: sentIds[0] || `bot-${Date.now()}`,
+                jid: recipient.jid, sender: "bot", senderName: "Bot",
+                timestamp: Date.now(), type: "text", text: message,
+              });
+            }
+            return;
           }
         }
 
@@ -145,9 +170,26 @@ export function createApiServer(deps: ApiDependencies) {
           const chunks = chunkMessage(text, deps.settings.textChunkLimit);
 
           for (let i = 0; i < chunks.length; i++) {
-            const result = await sock.sendMessage(recipient.jid, {
-              text: chunks[i],
-            });
+            let result;
+            // Retry logic for group sends — Baileys sometimes needs multiple attempts to establish Signal sessions
+            for (let attempt = 0; attempt < 3; attempt++) {
+              try {
+                result = await sock.sendMessage(recipient.jid, {
+                  text: chunks[i],
+                });
+                break;
+              } catch (err: any) {
+                if (attempt < 2 && err?.message?.includes("No sessions")) {
+                  // Force group metadata refresh and retry
+                  if (recipient.jid.endsWith("@g.us")) {
+                    try { await sock.groupMetadata(recipient.jid); } catch {}
+                  }
+                  await new Promise(r => setTimeout(r, 2000));
+                  continue;
+                }
+                throw err;
+              }
+            }
             if (result?.key.id) {
               deps.echoTracker.track(result.key.id);
               sentIds.push(result.key.id);

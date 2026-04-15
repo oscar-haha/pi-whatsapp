@@ -34,13 +34,21 @@ export class MessageHistory {
     return buf.slice(-capped);
   }
 
-  formatForContext(jid: string): string {
-    const buf = this.buffers.get(jid);
-    if (!buf || buf.length === 0) return "";
+  formatForContext(jid: string, relatedJids?: string[]): string {
+    // Merge history from all related JIDs (e.g., LID + phone number for the same contact)
+    let merged: HistoryEntry[] = [];
+    const allJids = [jid, ...(relatedJids || [])];
+    for (const j of allJids) {
+      const buf = this.buffers.get(j);
+      if (buf && buf.length > 0) {
+        this.pruneOldEntries(buf);
+        merged.push(...buf);
+      }
+    }
+    merged.sort((a, b) => a.timestamp - b.timestamp);
+    if (merged.length === 0) return "";
 
-    this.pruneOldEntries(buf);
-
-    const lines = buf.map((e) => {
+    const lines = merged.map((e) => {
       const time = new Date(e.timestamp).toLocaleTimeString("en-GB", {
         hour: "2-digit",
         minute: "2-digit",
@@ -50,6 +58,7 @@ export class MessageHistory {
         e.type === "text"
           ? e.text
           : (e.mediaDescriptor || `[${e.type}]`) +
+            (e.mediaPath ? ` (file: ${e.mediaPath})` : "") +
             (e.text ? ` ${e.text}` : "");
       return `${time} ${e.senderName}: ${content}`;
     });

@@ -55,6 +55,15 @@ export function isWhitelisted(jid: string): WhitelistEntry | null {
   return null;
 }
 
+/** Get all JIDs belonging to the same contact name (e.g., LID + phone number) */
+export function getRelatedJids(jid: string): string[] {
+  const entry = whitelist.contacts.find((c) => c.id === jid);
+  if (!entry) return [];
+  return whitelist.contacts
+    .filter((c) => c.name === entry.name && c.id !== jid)
+    .map((c) => c.id);
+}
+
 export function resolveRecipient(
   nameOrNumber: string,
 ): { jid: string; name: string } | null {
@@ -89,12 +98,17 @@ export function shouldProcessGroupMessage(
   jid: string,
   mentionedJids: string[],
   botJid: string,
+  botLid?: string,
 ): boolean {
   const group = whitelist.groups.find((g) => g.id === jid);
   if (!group) return false;
   if (!group.requireMention) return true;
 
-  // Check if bot was @-mentioned
-  const botNumber = botJid.replace(/@.*/, "");
-  return mentionedJids.some((m) => m.replace(/@.*/, "") === botNumber);
+  // Check if bot was @-mentioned (compare both phone number JID and LID)
+  const botNumber = botJid.replace(/@.*/, "").replace(/:.*/, "");
+  const botLidNumber = botLid?.replace(/@.*/, "").replace(/:.*/, "") || "";
+  return mentionedJids.some((m) => {
+    const mentionNumber = m.replace(/@.*/, "");
+    return mentionNumber === botNumber || mentionNumber === botLidNumber;
+  });
 }

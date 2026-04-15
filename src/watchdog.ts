@@ -6,7 +6,7 @@ import {
   getContentType,
   type WASocket,
   type WAMessage,
-} from "@whiskeysockets/baileys";
+} from "baileys";
 import { Boom } from "@hapi/boom";
 import pino from "pino";
 import {
@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 
 import { getSettings, getDataPath } from "./config.js";
-import { loadWhitelist, isWhitelisted, shouldProcessGroupMessage } from "./filter.js";
+import { loadWhitelist, isWhitelisted, shouldProcessGroupMessage, getRelatedJids, getWhitelist } from "./filter.js";
 import { MessageHistory } from "./history.js";
 import { ReconnectManager } from "./reconnect.js";
 import { SessionManager } from "./session.js";
@@ -45,6 +45,17 @@ sessionManager.setHistory(history);
 const echoTracker = new EchoTracker();
 const processedIncoming = new Set<string>(); // Track processed incoming message IDs
 const PROCESSED_MSG_TTL = 60 * 60 * 1000; // Keep for 1 hour
+
+// Pending forwards — hold forwarded messages until the user says what to do with them
+interface PendingForward {
+  text: string;
+  mediaFiles: string[];
+  mediaDescriptor: string;
+  timestamp: number;
+  timeoutId: ReturnType<typeof setTimeout>;
+}
+const pendingForwards = new Map<string, PendingForward>(); // jid → pending forward
+const FORWARD_TIMEOUT_MS = 5 * 60 * 1000; // 5 min to respond before forward is discarded
 
 // Ensure data directories exist
 mkdirSync(getDataPath("auth"), { recursive: true });
@@ -141,6 +152,20 @@ function restoreCredsIfNeeded(): void {
   }
 }
 
+// Check if a message is forwarded
+function isForwarded(msg: WAMessage): boolean {
+  const content = msg.message;
+  if (!content) return false;
+
+  const types = [
+    content.extendedTextMessage?.contextInfo,
+    content.imageMessage?.contextInfo,
+    content.documentMessage?.contextInfo,
+    content.videoMessage?.contextInfo,
+  ];
+  return types.some((ctx) => ctx?.isForwarded === true || (ctx?.forwardingScore ?? 0) > 0);
+}
+
 // Extract text from a WAMessage
 function extractText(msg: WAMessage): string {
   const content = msg.message;
@@ -219,6 +244,17 @@ async function connectToWhatsApp(): Promise<void> {
       connected = true;
       reconnectManager.onHealthy();
       console.log("[watchdog] Connected to WhatsApp");
+
+      // Pre-fetch group metadata to establish encryption sessions for whitelisted groups
+      const wl = getWhitelist();
+      for (const g of wl.groups) {
+        try {
+          await sock!.groupMetadata(g.id);
+          console.log(`[watchdog] Fetched group metadata: ${g.name} (${g.id})`);
+        } catch (err) {
+          console.log(`[watchdog] Failed to fetch group metadata for ${g.name}: ${err}`);
+        }
+      }
 
       // Notify if was offline >5 min
       const offlineDuration = reconnectManager.getOfflineDuration();
@@ -317,8 +353,10 @@ async function handleMessage(msg: WAMessage): Promise<void> {
   // Check group mention requirement
   if (entry.type === "group") {
     const botJid = sock?.user?.id || "";
+    const botLid = (sock?.user as any)?.lid || "";
     const mentions = extractMentions(msg);
-    if (!shouldProcessGroupMessage(jid, mentions, botJid)) {
+    // console.log(`[watchdog] Group check: botJid=${botJid} botLid=${botLid} mentions=${JSON.stringify(mentions)}`);
+    if (!shouldProcessGroupMessage(jid, mentions, botJid, botLid)) {
       // Still record in history even if not triggered
       recordHistory(msg, jid, entry.name);
       return;
@@ -369,14 +407,81 @@ async function handleMessage(msg: WAMessage): Promise<void> {
     setTimeout(() => processedIncoming.delete(msg.key.id!), PROCESSED_MSG_TTL);
   }
 
-  // Feed to session manager
-  const formattedHistory = history.formatForContext(jid);
+  // Handle forwarded messages — hold until user says what to do
+  if (isForwarded(msg)) {
+    console.log(`[watchdog] Forwarded message from ${senderName} — holding for instruction`);
+
+    // Clear any existing pending forward for this JID
+    const existing = pendingForwards.get(jid);
+    if (existing) clearTimeout(existing.timeoutId);
+
+    const timeoutId = setTimeout(async () => {
+      pendingForwards.delete(jid);
+      if (sock && connected) {
+        try {
+          const result = await sock.sendMessage(jid, { text: "⏰ Forwarded message expired (5 min). Forward it again if needed." });
+          if (result?.key.id) echoTracker.track(result.key.id);
+        } catch { /* non-fatal */ }
+      }
+    }, FORWARD_TIMEOUT_MS);
+
+    pendingForwards.set(jid, {
+      text: messageText,
+      mediaFiles: [...mediaFiles],
+      mediaDescriptor: media?.descriptor || "",
+      timestamp: Date.now(),
+      timeoutId,
+    });
+
+    // Acknowledge
+    if (sock && connected) {
+      try {
+        const desc = media?.path ? `📎 Forwarded ${media.descriptor || "file"}` : `📨 Forwarded message`;
+        const ack = `${desc} received. What would you like me to do with it?`;
+        const result = await sock.sendMessage(jid, { text: ack });
+        if (result?.key.id) echoTracker.track(result.key.id);
+      } catch { /* non-fatal */ }
+    }
+    return;
+  }
+
+  // Check if there's a pending forward to combine with this message
+  const pending = pendingForwards.get(jid);
+  let combinedMessage = messageText;
+  const combinedMedia = [...mediaFiles];
+  if (pending) {
+    clearTimeout(pending.timeoutId);
+    pendingForwards.delete(jid);
+    console.log(`[watchdog] Combining pending forward with instruction from ${senderName}`);
+    const mediaInfo = pending.mediaFiles.length > 0
+      ? `\n[Forwarded files: ${pending.mediaFiles.join(", ")}]`
+      : "";
+    combinedMessage = `[Forwarded message]: ${pending.text}${pending.mediaDescriptor ? " " + pending.mediaDescriptor : ""}${mediaInfo}\n\n[User instruction]: ${messageText}`;
+    combinedMedia.push(...pending.mediaFiles);
+  }
+
+  // Feed to session manager (merge history from all JIDs for same contact, e.g. LID + phone number)
+  const relatedJids = getRelatedJids(jid);
+  const formattedHistory = history.formatForContext(jid, relatedJids);
+
+  // Send acknowledgement for new sessions (not follow-ups to active sessions)
+  const isNewSession = !sessionManager.hasActiveSession(jid);
+  if (isNewSession && sock && connected) {
+    try {
+      const ack = `✓ New pi session initiated`;
+      const result = await sock.sendMessage(jid, { text: ack });
+      if (result?.key.id) echoTracker.track(result.key.id);
+    } catch {
+      // non-fatal
+    }
+  }
+
   sessionManager.handleMessage(
     jid,
     entry.name,
     formattedHistory,
-    messageText,
-    mediaFiles,
+    combinedMessage,
+    combinedMedia,
   );
 }
 

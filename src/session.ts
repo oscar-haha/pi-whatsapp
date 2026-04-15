@@ -1,13 +1,40 @@
 import { execFileSync, execSync } from "node:child_process";
-import { writeFileSync, unlinkSync, mkdirSync, existsSync } from "node:fs";
+import { writeFileSync, readFileSync, unlinkSync, mkdirSync, existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { getDataPath, getProjectRoot } from "./config.js";
 import { cleanupOldMedia } from "./media.js";
 import { getProjectDir, getArtifactsDir } from "./commands.js";
+import { getRelatedJids } from "./filter.js";
 import type { MessageHistory } from "./history.js";
 import type { SessionInfo, Settings } from "./types.js";
 
 export type SendFallbackFn = (jid: string, text: string) => Promise<void>;
+
+function getTimezoneInfo(): { timezone: string; offset: string; description: string } {
+  try {
+    const configPath = "/home/piuser/pi-whatsapp/config/timezone.json";
+    if (existsSync(configPath)) {
+      const config = JSON.parse(readFileSync(configPath, "utf-8"));
+      // Calculate current offset for this timezone
+      const now = new Date();
+      const formatter = new Intl.DateTimeFormat("en-GB", {
+        timeZone: config.timezone,
+        timeZoneName: "shortOffset",
+      });
+      const parts = formatter.formatToParts(now);
+      const offsetPart = parts.find(p => p.type === "timeZoneName")?.value || "+00:00";
+      // Convert "GMT+1" to "+01:00" format
+      const match = offsetPart.match(/GMT([+-]?\d+)?/);
+      let offset = "+00:00";
+      if (match && match[1]) {
+        const hours = parseInt(match[1]);
+        offset = `${hours >= 0 ? "+" : "-"}${String(Math.abs(hours)).padStart(2, "0")}:00`;
+      }
+      return { timezone: config.timezone, offset, description: config.description || config.timezone };
+    }
+  } catch {}
+  return { timezone: "Europe/London", offset: "+00:00", description: "UK time (default)" };
+}
 
 export class SessionManager {
   private sessions = new Map<string, SessionInfo>();
@@ -70,35 +97,86 @@ export class SessionManager {
   ): void {
     const tmuxName = this.sanitizeTmuxName(name);
 
-    // Build the context file that pi will receive
-    const contextParts: string[] = [];
+    // System prompt: minimal identity only (Kiro ignores system prompt tool instructions)
+    const systemPrompt =
+      "You are a WhatsApp bot. You respond ONLY via the whatsapp-send tool. " +
+      "The user CANNOT see text you output — only messages sent via whatsapp-send.\n" +
+      `To reply, call: whatsapp-send with to="${name}" and your response in the message parameter.`;
 
+    // User message: tools + context + the actual WhatsApp message
+    // (Kiro respects user message instructions but ignores system prompt)
+    const tz = getTimezoneInfo();
+    const msgParts: string[] = [];
+
+    msgParts.push(
+      `TIMEZONE: ${tz.timezone} (${tz.description}). Current offset: UTC${tz.offset}. ALL dates/times MUST use ${tz.offset} offset.\n\n` +
+        "TOOLS AVAILABLE TO YOU:\n" +
+        "- Calendar: gccli (installed, run via bash). Two accounts configured:\n" +
+        "    Work:   gccli oscar@yulife.com events primary\n" +
+        "    Family: gccli oscarharry@gmail.com events family01731583260347462556@group.calendar.google.com\n" +
+        `    Create (family, default): gccli oscarharry@gmail.com create family01731583260347462556@group.calendar.google.com --summary 'Title' --start 2026-04-17T15:00:00${tz.offset} --end 2026-04-17T16:00:00${tz.offset}\n` +
+        `    Create (work): gccli oscar@yulife.com create primary --summary 'Title' --start 2026-04-17T15:00:00${tz.offset} --end 2026-04-17T16:00:00${tz.offset}\n` +
+        "    DEFAULT: Use the family calendar unless the user says 'work calendar'. Use gccli --help for full syntax.\n" +
+        "    IMPORTANT: Before creating events, verify day-of-week matches the date by running: date -d YYYY-MM-DD +%A\n" +
+        "- Todo lists: use the 'todo' tool. Actions: list, create, update, append, delete, lists.\n" +
+        "    Lists: shared (default), shopping, or any custom name. E.g., todo create --title 'Buy milk' --list shopping\n" +
+        "- Web research: delegate to 'web-researcher' subagent (has websearch, webfetch, browser tools)\n" +
+        "- Research files: ~/research/ (previous findings, INDEX.md)\n" +
+        "- Send replies: whatsapp-send tool (to=\"" + name + "\")\n" +
+        "- Send files/images: whatsapp-send with document parameter\n\n" +
+        "RULES:\n" +
+        "- When images are attached, extract text with: tesseract /path/to/image.jpg stdout 2>/dev/null (via bash). This is fast and free. Use the read tool to view images only if you need to see the visual content, not just text.\n" +
+        "- EVERY response MUST use whatsapp-send. No exceptions.\n" +
+        "- Keep messages concise and mobile-friendly.\n" +
+        "- Include clickable links when sharing products, people, or research.\n" +
+        "- Use subagents for complex tasks (research, code analysis, planning).\n" +
+        "- For web research, delegate to 'web-researcher' subagent. Do NOT curl yourself.\n" +
+        "- You HAVE internet access via bash. Do NOT refuse requests.\n" +
+        "- Never send code inline — use the document parameter for code files.",
+    );
+
+    // History file reference
     if (history) {
-      contextParts.push(history);
+      const historyFile = `/tmp/wa-history-${randomUUID()}.txt`;
+      writeFileSync(historyFile, history, "utf-8");
+      msgParts.push(
+        `\nFull conversation history: ${historyFile} (read if you need earlier context)`,
+      );
     }
 
+    // Media attachments
     if (mediaFiles.length > 0) {
-      contextParts.push(
+      msgParts.push(
         "\n[Attached media files]\n" +
           mediaFiles.map((f) => `- ${f}`).join("\n"),
       );
     }
 
-    contextParts.push(
-      "\n[CRITICAL INSTRUCTIONS — YOU MUST FOLLOW THESE]\n" +
-        "You are responding to a WhatsApp message. Your ONLY way to communicate is the whatsapp-send tool.\n" +
-        "The user CANNOT see any text you output. They can ONLY see messages sent via whatsapp-send.\n" +
-        "If you do not call whatsapp-send, the user receives NOTHING.\n\n" +
-        `To reply, call: whatsapp-send with to="${name}" and your response in the message parameter.\n\n` +
-        "Rules:\n" +
-        "- EVERY response MUST end with a whatsapp-send tool call. No exceptions.\n" +
-        "- Keep messages concise and mobile-friendly.\n" +
-        "- Never send code inline — use the document parameter for code files.\n" +
-        "- You can message any whitelisted contact using whatsapp-send.\n" +
-        "- You HAVE internet access. You can use bash with curl to fetch web pages, search Google, or access any public URL.\n" +
-        "- You have full tool access: bash, read, write, edit, grep, and all pi tools.\n" +
-        "- Do NOT refuse requests by saying you can't access the internet — you can.",
-    );
+    // Recent conversation context
+    if (this.history) {
+      const allJids = [jid, ...getRelatedJids(jid)];
+      let recent: import("./types.js").HistoryEntry[] = [];
+      for (const j of allJids) {
+        recent.push(...this.history.get(j, 10));
+      }
+      recent.sort((a, b) => a.timestamp - b.timestamp);
+      const lastFew = recent.slice(-6);
+      const prior = lastFew.slice(0, -1);
+      const latest = lastFew[lastFew.length - 1];
+      const formatEntry = (e: import("./types.js").HistoryEntry) => {
+        const time = new Date(e.timestamp).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false });
+        const media = e.mediaPath ? ` (file: ${e.mediaPath})` : "";
+        const content = e.type === "text" ? e.text : `[${e.type}]${media}`;
+        const truncated = (content || "").length > 200 ? (content || "").slice(0, 200) + "..." : content;
+        return `${time} ${e.senderName}: ${truncated}`;
+      };
+      if (prior.length > 0) {
+        msgParts.push("\n[Recent conversation]\n" + prior.map(formatEntry).join("\n"));
+      }
+    }
+
+    // The actual WhatsApp message — last so it's most prominent
+    msgParts.push(`\n[WhatsApp message from ${name} — respond to this]:\n${message}`);
 
     // Ensure project directory exists
     const projectDir = getProjectDir(jid);
@@ -110,19 +188,24 @@ export class SessionManager {
       mkdirSync(artifactsDir, { recursive: true });
     }
 
-    // Write context to a temp file
+    // Write system prompt (minimal identity) to a temp file
     const contextFile = `/tmp/wa-context-${randomUUID()}.txt`;
-    writeFileSync(contextFile, contextParts.join("\n"), "utf-8");
+    writeFileSync(contextFile, systemPrompt, "utf-8");
 
-    // Write the initial message to a temp file — will be passed as pi's initial prompt via -p
+    // Write user message (tools + context + WhatsApp message) to a temp file
     const msgFile = `/tmp/wa-msg-${randomUUID()}.txt`;
-    writeFileSync(msgFile, `[WhatsApp message from ${name}]: ${message}`, "utf-8");
+    writeFileSync(msgFile, msgParts.join("\n"), "utf-8");
 
     const extensionPath = `${getProjectRoot()}/src/index.ts`;
     const apiPort = this.settings.apiPort;
 
-    // Spawn tmux session
+    // Spawn tmux session (kill any stale one with the same name first)
     try {
+      try {
+        execSync(`tmux kill-session -t ${tmuxName}`, { stdio: "ignore" });
+      } catch {
+        // no existing session — fine
+      }
       execSync(
         `cd "${projectDir}" && tmux new-session -d -s ${tmuxName} -x 200 -y 50`,
         { stdio: "ignore" },
@@ -134,16 +217,28 @@ export class SessionManager {
         { stdio: "ignore" },
       );
       execSync(
+        `tmux set-environment -t ${tmuxName} PI_WHATSAPP_NAME "${name}"`,
+        { stdio: "ignore" },
+      );
+      execSync(
         `tmux set-environment -t ${tmuxName} PI_WHATSAPP_API_PORT "${apiPort}"`,
         { stdio: "ignore" },
       );
 
       // Start pi interactively with the extension and context
+      // Export env vars inline so pi inherits them (tmux set-environment doesn't propagate to existing shells)
       let piCmd =
-        `pi -e ${extensionPath} ` +
+        `PI_WHATSAPP_JID="${jid}" PI_WHATSAPP_NAME="${name}" PI_WHATSAPP_API_PORT="${apiPort}" ` +
+        `pi -ne ` +
+        `--model WhatsApp ` + // priority combo: haiku-4.5 → sonnet-4-6 → gpt-5.4-mini → gemini-3-flash
+        `-e ${extensionPath} ` + // pi-whatsapp extension
+        `-e ~/.pi/agent/extensions/subagent/index.ts ` + // subagent extension
+        `-e ~/.pi/agent/extensions/ripgrep.ts ` +    // ripgrep extension
+        `-e ~/.pi/agent/extensions/todos/index.ts ` + // todo list extension
         `--session-dir "${artifactsDir}" ` +
-        `--append-system-prompt @${contextFile}`;
-        
+        `--system-prompt @${contextFile} ` +
+        `@${msgFile}`;
+
       if (resumeSessionFile) {
         piCmd += ` --session "${resumeSessionFile}"`;
       }
@@ -152,14 +247,8 @@ export class SessionManager {
         stdio: "ignore",
       });
 
-      // Wait for pi to initialize, then feed the first message
-      setTimeout(() => {
-        this.feedMessage(
-          { name, jid, tmuxSession: tmuxName, lastActivity: Date.now(), idleTimer: null },
-          message,
-          mediaFiles,
-        );
-      }, 3000);
+      // Mark pending response (pi gets the message via -p flag)
+      this.pendingResponses.set(jid, Date.now());
     } catch (err) {
       console.error(`[session] Failed to spawn tmux session ${tmuxName}:`, err);
       return;
@@ -193,10 +282,10 @@ export class SessionManager {
         const truncated = lastBotMsg.text.length > 500
           ? lastBotMsg.text.slice(0, 500) + "..."
           : lastBotMsg.text;
-        content += `[Your last reply to the user]:\n${truncated}\n\n`;
+        content += `[Context — your previous reply for reference only, do NOT re-send or acknowledge it]:\n${truncated}\n\n`;
       }
     }
-    content += `[Current message — respond to this]\n[WhatsApp message from ${session.name}]: ${message}`;
+    content += `[NEW message from ${session.name} — reply to THIS message only]\n${message}`;
     if (mediaFiles.length > 0) {
       content +=
         "\n\n[Attached media files]\n" +
@@ -288,8 +377,25 @@ export class SessionManager {
           `[session] Idle timeout for ${session.tmuxSession} (${this.settings.sessionTimeoutMinutes} min)`,
         );
       }
+      // Scrape and send any unsent response before killing
+      if (this.pendingResponses.has(jid) && this.sendFallback) {
+        const output = this.scrapeLastResponse(session.tmuxSession);
+        const errorOutput = !output ? this.scrapeRawError(session.tmuxSession) : null;
+        const message = output || (errorOutput ? `⚠️ Session timed out: ${errorOutput}` : "⚠️ Session timed out without a response. Try again.");
+        try {
+          this.sendFallback(jid, message);
+        } catch {
+          // non-fatal
+        }
+        this.pendingResponses.delete(jid);
+      }
       this.killSession(jid);
     }, extensions > 0 ? 5 * 60 * 1000 : this.settings.sessionTimeoutMinutes * 60 * 1000);
+  }
+
+  hasActiveSession(jid: string): boolean {
+    const session = this.sessions.get(jid);
+    return !!session && this.isSessionAlive(session.tmuxSession);
   }
 
   private isSessionAlive(tmuxName: string): boolean {
@@ -347,6 +453,20 @@ export class SessionManager {
       for (const [jid, session] of this.sessions) {
         if (!this.isSessionAlive(session.tmuxSession)) {
           console.log(`[session] Dead session detected: ${session.tmuxSession} — cleaning up`);
+          // Scrape and send any unsent response before cleaning up
+          const deadPending = this.pendingResponses.get(jid);
+          if (deadPending && this.sendFallback) {
+            const output = this.scrapeLastResponse(session.tmuxSession);
+            const errorOutput = !output ? this.scrapeRawError(session.tmuxSession) : null;
+            const message = output || (errorOutput ? `⚠️ Session crashed: ${errorOutput}` : "⚠️ Session ended without a response. Try again.");
+            console.log(`[session] Fallback sending from dead session: ${session.tmuxSession}`);
+            try {
+              await this.sendFallback(jid, message);
+              console.log(`[session] Fallback send completed for ${session.name}`);
+            } catch (err) {
+              console.error(`[session] Fallback send failed:`, err);
+            }
+          }
           if (session.idleTimer) clearTimeout(session.idleTimer);
           this.sessions.delete(jid);
           this.pendingResponses.delete(jid);
@@ -377,56 +497,106 @@ export class SessionManager {
     }, 5_000); // Check every 5 seconds
   }
 
+  /** Scrape raw error text from tmux (for crashed sessions) */
+  private scrapeRawError(tmuxName: string): string | null {
+    try {
+      const raw = execSync(
+        `tmux capture-pane -t ${tmuxName} -p -S -20`,
+        { encoding: "utf-8", timeout: 3000 },
+      );
+      const lines = raw.split("\n").map(l => l.trim()).filter(l => l.length > 0);
+      // Look for error-like lines
+      const errorLines = lines.filter(l =>
+        l.startsWith("Error:") || l.startsWith("error:") ||
+        l.includes("not found") || l.includes("ENOENT") ||
+        l.includes("failed") || l.includes("Cannot")
+      );
+      if (errorLines.length > 0) return errorLines.join(" ").slice(0, 300);
+      // Fallback: last non-prompt line
+      const lastContent = lines.filter(l => !l.endsWith("$") && !l.includes("piuser@")).pop();
+      return lastContent?.slice(0, 300) || null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Scrape pi's last response from the tmux pane */
   private scrapeLastResponse(tmuxName: string): string | null {
     try {
       const raw = execSync(
-        `tmux capture-pane -t ${tmuxName} -p -S -200`,
+        `tmux capture-pane -t ${tmuxName} -p -S -300`,
         { encoding: "utf-8", timeout: 3000 },
       );
 
       const lines = raw.split("\n");
 
-      // Find the last user message marker and extract everything after it until the prompt
-      let responseStart = -1;
-      let responseEnd = lines.length;
-
+      // 1. Find the start of the current response block
+      // We look for the last turn separator (long line of ─)
+      let separatorIndex = -1;
       for (let i = lines.length - 1; i >= 0; i--) {
-        const line = lines[i].trim();
-        // Detect pi's prompt line (status bar or empty prompt)
-        if (line.startsWith("~/") || line.match(/^↑.*↓.*%.*128k/)) {
-          responseEnd = i;
-        }
-        // Detect the response start (after tool output or the user message)
-        if (line.startsWith("[WhatsApp message from") || line.startsWith("WhatsApp Send")) {
-          responseStart = i + 1;
+        if (lines[i].match(/^─{20,}/)) {
+          separatorIndex = i;
           break;
         }
       }
 
-      if (responseStart < 0) {
-        // Fallback: take everything between the last two separator lines
-        const seps: number[] = [];
-        for (let i = 0; i < lines.length; i++) {
-          if (lines[i].match(/^─{20,}/)) seps.push(i);
-        }
-        if (seps.length >= 2) {
-          responseStart = seps[seps.length - 2] + 1;
-          responseEnd = seps[seps.length - 1];
+      // If no separator found, try to find the last user message marker
+      if (separatorIndex === -1) {
+        for (let i = lines.length - 1; i >= 0; i--) {
+          if (lines[i].startsWith("[WhatsApp message from")) {
+            separatorIndex = i;
+            break;
+          }
         }
       }
 
-      if (responseStart < 0) return null;
+      if (separatorIndex === -1) return null;
 
-      const response = lines
-        .slice(responseStart, responseEnd)
-        .map((l) => l.replace(/^ /, "")) // pi adds leading space
-        .join("\n")
-        .trim();
+      // 2. Extract the content from the separator until the end or next prompt
+      const contentLines = lines.slice(separatorIndex + 1);
+      const cleanedLines: string[] = [];
+      let inToolBlock = false;
 
-      // Skip if it's too short or looks like a tool call/error
+      for (let line of contentLines) {
+        const trimmed = line.trim();
+        
+        // Skip prompt/status bar lines
+        if (trimmed.match(/^↑.*↓.*%.*128k/) || trimmed.match(/^~\//) || trimmed.includes("piuser@")) {
+          continue;
+        }
+
+        // Skip turn-timing and UI noise
+        if (trimmed.match(/^Took \d+(\.\d+)?s/) || trimmed.match(/^\(\d+ earlier lines\.\.\.\)$/)) {
+          continue;
+        }
+
+        // Detect and skip tool calls and their immediate output blocks
+        // This is a bit complex, but we want to skip anything that looks like $ command
+        // or the response to a command until we see prose again.
+        if (trimmed.startsWith("$ ") || trimmed.startsWith("read ") || trimmed.startsWith("edit ") || trimmed.startsWith("write ")) {
+          inToolBlock = true;
+          continue;
+        }
+
+        // If we see a line that starts with a letter and is likely prose, end tool block
+        if (inToolBlock && trimmed.length > 0 && trimmed[0].match(/[A-Za-z]/)) {
+          // Check if it's not a common tool error or output line
+          if (!trimmed.startsWith("No matches found") && !trimmed.startsWith("Error:")) {
+            inToolBlock = false;
+          }
+        }
+
+        if (inToolBlock) continue;
+
+        // Remove pi's leading space in the terminal output
+        cleanedLines.push(line.replace(/^ /, ""));
+      }
+
+      const response = cleanedLines.join("\n").trim();
+
+      // Final check: don't send if it's too short or contains common tool markers we missed
       if (response.length < 5) return null;
-      if (response.startsWith("$") || response.startsWith("read ")) return null;
+      if (response.match(/^(\$|read |edit |write |ls |find |rg |cat )/)) return null;
 
       return response;
     } catch {

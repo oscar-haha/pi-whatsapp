@@ -19,7 +19,7 @@
   "dependencies": {
     "@hapi/boom": "^10.0.1",
     "@sinclair/typebox": "^0.34.0",
-    "@whiskeysockets/baileys": "^6.17.16",
+    "baileys": "7.0.0-rc.9",
     "pino": "^9.0.0",
     "qrcode-terminal": "^0.12.0"
   },

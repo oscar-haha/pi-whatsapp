@@ -8,8 +8,8 @@ import {
 } from "node:fs";
 import { extname, basename } from "node:path";
 import { getDataPath } from "./config.js";
-import type { WAMessage } from "@whiskeysockets/baileys";
-import { downloadMediaMessage, getContentType } from "@whiskeysockets/baileys";
+import type { WAMessage } from "baileys";
+import { downloadMediaMessage, getContentType } from "baileys";
 
 const MIME_TO_EXT: Record<string, string> = {
   "image/jpeg": ".jpg",

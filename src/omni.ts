@@ -214,6 +214,11 @@ export async function fetchAllQuotas(): Promise<AccountQuota[]> {
         case "antigravity":
           entry.quotas = await fetchAntigravityQuota(conn.accessToken);
           break;
+        case "gemini-cli":
+          // Gemini CLI tokens lack the cclog/experimentsandconfigs scopes
+          // needed for the Antigravity quota API — skip gracefully
+          entry.error = "Limited scopes — use Antigravity connection for quota data";
+          break;
         case "codex":
           entry.quotas = await fetchCodexQuota(conn.accessToken, conn.psd.workspaceId || "");
           entry.plan = conn.psd.workspacePlanType || null;

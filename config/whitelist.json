@@ -1,7 +1,10 @@
 {
   "contacts": [
     { "id": "447835074499@s.whatsapp.net", "name": "Oscar" },
-    { "id": "15827004879044@lid", "name": "Oscar" }
+    { "id": "15827004879044@lid", "name": "Oscar" },
+    { "id": "95056283353132@lid", "name": "Jess" }
   ],
-  "groups": []
+  "groups": [
+    { "id": "120363424332109287@g.us", "name": "Robo H de L", "requireMention": true }
+  ]
 }
